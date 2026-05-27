@@ -1,0 +1,840 @@
+```react
+import React, { useState, useEffect, useRef } from 'react';
+import { 
+  Play, Pause, Download, Volume2, Sparkles, RefreshCw, 
+  Trash2, FileText, History, Info, Settings, Moon, Sun, 
+  ChevronRight, Check, AlertCircle, Share2, HelpCircle
+} from 'lucide-react';
+
+// Cấu hình ban đầu cho API Gemini
+const API_KEY = ""; // Sẽ tự động lấy từ môi trường runtime nếu có
+
+// Danh sách các giọng đọc chất lượng cao của Gemini hỗ trợ tiếng Việt mượt mà
+const VOICES = [
+  { id: 'Kore', name: 'Kore (Giọng nữ trầm ấm)', gender: 'Nữ', accent: 'Miền Bắc', style: 'Tin tức, thời sự' },
+  { id: 'Aoede', name: 'Aoede (Giọng nữ ngọt ngào)', gender: 'Nữ', accent: 'Miền Nam', style: 'Kể chuyện, tâm sự' },
+  { id: 'Charon', name: 'Charon (Giọng nam trung tính)', gender: 'Nam', accent: 'Toàn quốc', style: 'Trang trọng' },
+  { id: 'Puck', name: 'Puck (Giọng nam năng động)', gender: 'Nam', accent: 'Miền Bắc', style: 'Quảng cáo, review' },
+  { id: 'Fenrir', name: 'Fenrir (Giọng nam trầm ấm)', gender: 'Nam', accent: 'Toàn quốc', style: 'Thuyết minh' },
+  { id: 'Leda', name: 'Leda (Giọng nữ nhẹ nhàng)', gender: 'Nữ', accent: 'Miền Nam', style: 'Hướng dẫn, trợ lý' }
+];
+
+// Các đoạn văn bản mẫu chuẩn Kenh14 để người dùng test nhanh
+const SAMPLE_TEXTS = [
+  {
+    title: "Tin giật gân xã hội",
+    content: "Chiều ngày 27 tháng 5, người dân tại khu vực cầu Trường Tiền, thành phố Huế bất ngờ phát hiện một người đàn ông có biểu hiện bất thường, liên tục la hét trước khi nhảy xuống sông tự tử. Lực lượng chức năng đã nhanh chóng có mặt để ứng cứu."
+  },
+  {
+    title: "Tin Công Nghệ AI",
+    content: "Trí tuệ nhân tạo thế hệ mới đang thay đổi hoàn toàn cách chúng ta tiếp cận thông tin. Giờ đây, bạn chỉ cần dán một bài báo bất kỳ là đã có ngay một file âm thanh đọc tự nhiên, chuẩn radio để nghe mọi lúc mọi nơi."
+  },
+  {
+    title: "Lời chào mừng",
+    content: "Chào mừng bạn đến với ứng dụng chuyển đổi văn bản thành giọng đọc chuyên nghiệp. Chúc bạn có những trải nghiệm tuyệt vời và tạo ra các file âm thanh ưng ý nhất!"
+  }
+];
+
+export default function App() {
+  const [text, setText] = useState(SAMPLE_TEXTS[0].content);
+  const [selectedVoice, setSelectedVoice] = useState('Kore');
+  const [emotion, setEmotion] = useState('normal'); // normal, excited, whisper, serious
+  const [speed, setSpeed] = useState(1.0);
+  const [loading, setLoading] = useState(false);
+  const [audioUrl, setAudioUrl] = useState(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [history, setHistory] = useState([]);
+  const [activeTab, setActiveTab] = useState('generator'); // generator, history, instruction
+  const [notification, setNotification] = useState(null);
+  const [darkMode, setDarkMode] = useState(false);
+  const [customApiKey, setCustomApiKey] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  
+  // Trạng thái cho Audio Player
+  const [duration, setDuration] = useState(0);
+  const [currentTime, setCurrentTime] = useState(0);
+
+  const audioRef = useRef(null);
+
+  // Hiển thị thông báo Toast tự chế (Không dùng alert)
+  const showToast = (message, type = 'info') => {
+    setNotification({ message, type });
+    setTimeout(() => {
+      setNotification(null);
+    }, 4000);
+  };
+
+  // Hàm chuyển đổi PCM sang WAV (Bắt buộc đối với dữ liệu từ Gemini TTS)
+  const convertPCMToWAV = (pcmBase64, sampleRate = 24000) => {
+    try {
+      const binaryString = window.atob(pcmBase64);
+      const len = binaryString.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      
+      const buffer = bytes.buffer;
+      const view = new DataView(buffer);
+      
+      // Tạo WAV Header 44 bytes
+      const wavHeader = new ArrayBuffer(44);
+      const headerView = new DataView(wavHeader);
+      
+      /* RIFF identifier */
+      headerView.setUint32(0, 0x52494646, false); // "RIFF"
+      /* file length */
+      headerView.setUint32(4, 36 + buffer.byteLength, true);
+      /* RIFF type */
+      headerView.setUint32(8, 0x57415645, false); // "WAVE"
+      /* format chunk identifier */
+      headerView.setUint32(12, 0x666d7420, false); // "fmt "
+      /* format chunk length */
+      headerView.setUint32(16, 16, true);
+      /* sample format (raw) */
+      headerView.setUint16(20, 1, true); // PCM - Integer
+      /* channel count */
+      headerView.setUint16(22, 1, true); // Mono
+      /* sample rate */
+      headerView.setUint32(24, sampleRate, true);
+      /* byte rate (sample rate * block align) */
+      headerView.setUint32(28, sampleRate * 2, true);
+      /* block align (channel count * bytes per sample) */
+      headerView.setUint16(32, 2, true);
+      /* bits per sample */
+      headerView.setUint16(34, 16, true);
+      /* data chunk identifier */
+      headerView.setUint32(36, 0x64617461, false); // "data"
+      /* chunk length */
+      headerView.setUint32(40, buffer.byteLength, true);
+      
+      // Gộp Header và Data
+      const blob = new Blob([wavHeader, buffer], { type: 'audio/wav' });
+      return URL.createObjectURL(blob);
+    } catch (error) {
+      console.error("Lỗi giải mã âm thanh:", error);
+      return null;
+    }
+  };
+
+  // Hàm gọi API chuyển văn bản thành giọng nói
+  const handleGenerateTTS = async () => {
+    if (!text.trim()) {
+      showToast("Vui lòng nhập văn bản tiếng Việt để đọc!", "warning");
+      return;
+    }
+
+    setLoading(true);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      setIsPlaying(false);
+    }
+
+    // Thiết lập lời nhắc phong cách đọc cho AI dựa trên cảm xúc và tốc độ
+    let stylePrompt = "Hãy đọc đoạn văn tiếng Việt sau đây với giọng phát thanh viên chuẩn, rõ ràng, ngắt nghỉ đúng dấu câu.";
+    if (emotion === 'excited') {
+      stylePrompt = "Hãy đọc thật hào hứng, vui tươi, tràn đầy năng lượng bằng tiếng Việt:";
+    } else if (emotion === 'whisper') {
+      stylePrompt = "Say in a whisper và đọc thật khẽ khàng, chậm rãi bằng tiếng Việt:";
+    } else if (emotion === 'serious') {
+      stylePrompt = "Hãy đọc với tông giọng nghiêm túc, trang trọng, chuẩn thời sự chính luận tiếng Việt:";
+    }
+
+    // Điều chỉnh tốc độ trong prompt nếu cần thiết
+    if (speed < 0.9) {
+      stylePrompt += " Hãy đọc với tốc độ chậm rãi hơn bình thường.";
+    } else if (speed > 1.1) {
+      stylePrompt += " Hãy đọc với tốc độ nhanh gọn, dứt khoát.";
+    }
+
+    const payloadText = `${stylePrompt}\n\n"${text}"`;
+    const finalApiKey = customApiKey || API_KEY;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${finalApiKey}`;
+
+    let retries = 5;
+    let delay = 1000;
+    let success = false;
+    let audioDataUrl = null;
+
+    while (retries > 0 && !success) {
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: payloadText }] }],
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: selectedVoice
+                  }
+                }
+              }
+            },
+            model: "gemini-2.5-flash-preview-tts"
+          })
+        });
+
+        if (!response.ok) {
+          throw new Error(`Mã lỗi HTTP: ${response.status}`);
+        }
+
+        const result = await response.json();
+        const base64Audio = result.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        const mimeType = result.candidates?.[0]?.content?.parts?.[0]?.inlineData?.mimeType || "audio/L16;rate=24000";
+        
+        // Trích xuất tần số lấy mẫu (Sample Rate) từ mimeType
+        let sampleRate = 24000;
+        const rateMatch = mimeType.match(/rate=(\d+)/);
+        if (rateMatch && rateMatch[1]) {
+          sampleRate = parseInt(rateMatch[1], 10);
+        }
+
+        if (base64Audio) {
+          audioDataUrl = convertPCMToWAV(base64Audio, sampleRate);
+          if (audioDataUrl) {
+            success = true;
+          } else {
+            throw new Error("Không thể giải mã PCM sang định dạng WAV.");
+          }
+        } else {
+          throw new Error("Không tìm thấy dữ liệu âm thanh trả về từ API.");
+        }
+      } catch (error) {
+        retries--;
+        if (retries === 0) {
+          setLoading(false);
+          showToast(`Lỗi chuyển đổi: ${error.message}. Hãy thử lại hoặc thiết lập API Key cá nhân trong phần cài đặt!`, "error");
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, delay));
+        delay *= 2; // Exponential backoff
+      }
+    }
+
+    if (success && audioDataUrl) {
+      setAudioUrl(audioDataUrl);
+      setLoading(false);
+      showToast("Đã chuyển đổi thành công! Sẵn sàng phát âm thanh.", "success");
+
+      // Lưu vào danh sách lịch sử lưu trữ cục bộ
+      const newItem = {
+        id: Date.now().toString(),
+        text: text.length > 60 ? text.substring(0, 60) + "..." : text,
+        fullText: text,
+        voice: selectedVoice,
+        date: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }) + ' ' + new Date().toLocaleDateString('vi-VN'),
+        url: audioDataUrl
+      };
+      setHistory(prev => [newItem, ...prev]);
+    }
+  };
+
+  // Trình phát nhạc điều khiển phát trực tiếp
+  const togglePlay = () => {
+    if (!audioRef.current || !audioUrl) return;
+
+    if (isPlaying) {
+      audioRef.current.pause();
+      setIsPlaying(false);
+    } else {
+      audioRef.current.play()
+        .then(() => setIsPlaying(true))
+        .catch(err => {
+          showToast("Không thể phát audio: " + err.message, "error");
+        });
+    }
+  };
+
+  // Cập nhật thanh thời lượng của audio
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    const handleTimeUpdate = () => setCurrentTime(audio.currentTime);
+    const handleDurationChange = () => setDuration(audio.duration || 0);
+    const handleEnded = () => setIsPlaying(false);
+
+    audio.addEventListener('timeupdate', handleTimeUpdate);
+    audio.addEventListener('durationchange', handleDurationChange);
+    audio.addEventListener('ended', handleEnded);
+
+    return () => {
+      audio.removeEventListener('timeupdate', handleTimeUpdate);
+      audio.removeEventListener('durationchange', handleDurationChange);
+      audio.removeEventListener('ended', handleEnded);
+    };
+  }, [audioUrl]);
+
+  const handleSeek = (e) => {
+    const seekTime = parseFloat(e.target.value);
+    if (audioRef.current) {
+      audioRef.current.currentTime = seekTime;
+      setCurrentTime(seekTime);
+    }
+  };
+
+  // Tải file âm thanh về máy (WAV chuẩn chất lượng cao)
+  const handleDownload = () => {
+    if (!audioUrl) return;
+    const link = document.createElement('a');
+    link.href = audioUrl;
+    link.download = `Giọng-đọc-Kenh14_${Date.now()}.wav`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast("Đã bắt đầu tải file âm thanh chất lượng cao về điện thoại/máy tính của bạn!", "success");
+  };
+
+  // Chia sẻ hoặc Sao chép link audio
+  const handleShare = () => {
+    if (!audioUrl) return;
+    navigator.clipboard.writeText(audioUrl);
+    showToast("Đã sao chép liên kết âm thanh vào khay nhớ tạm!", "success");
+  };
+
+  // Chọn văn bản mẫu nhanh
+  const applySample = (content) => {
+    setText(content);
+    showToast("Đã áp dụng văn bản mẫu!", "info");
+  };
+
+  // Định dạng thời gian audio
+  const formatTime = (time) => {
+    if (isNaN(time)) return "0:00";
+    const minutes = Math.floor(time / 60);
+    const seconds = Math.floor(time % 60);
+    return `${minutes}:${seconds < 10 ? '0' : ''}${seconds}`;
+  };
+
+  return (
+    <div className={`min-h-screen font-sans transition-colors duration-300 ${darkMode ? 'bg-slate-900 text-slate-100' : 'bg-slate-50 text-slate-800'}`}>
+      
+      {/* Thẻ thông báo độc quyền không lo bị chặn bởi iFrame */}
+      {notification && (
+        <div className="fixed top-5 left-1/2 transform -translate-x-1/2 z-50 w-11/12 max-w-md animate-bounce">
+          <div className={`flex items-center gap-3 p-4 rounded-xl shadow-xl border ${
+            notification.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950 dark:border-emerald-900 dark:text-emerald-200' :
+            notification.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950 dark:border-rose-900 dark:text-rose-200' :
+            'bg-indigo-50 border-indigo-200 text-indigo-800 dark:bg-indigo-950 dark:border-indigo-900 dark:text-indigo-200'
+          }`}>
+            {notification.type === 'success' ? <Check className="w-5 h-5 text-emerald-500 shrink-0" /> : 
+             notification.type === 'error' ? <AlertCircle className="w-5 h-5 text-rose-500 shrink-0" /> : 
+             <Info className="w-5 h-5 text-indigo-500 shrink-0" />}
+            <span className="text-sm font-medium">{notification.message}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Ẩn thẻ phát âm thanh */}
+      <audio ref={audioRef} src={audioUrl || ""} />
+
+      {/* HEADER ỨNG DỤNG */}
+      <header className={`sticky top-0 z-30 border-b backdrop-blur-md px-4 py-3 flex items-center justify-between ${
+        darkMode ? 'bg-slate-900/90 border-slate-800' : 'bg-white/95 border-slate-200'
+      }`}>
+        <div className="flex items-center gap-2">
+          <div className="bg-red-600 text-white p-2 rounded-lg font-bold tracking-tight text-xs flex items-center justify-center">
+            K14 Voice
+          </div>
+          <div>
+            <h1 className="text-base font-bold tracking-wide">AI Reader</h1>
+            <p className="text-[10px] text-slate-500 dark:text-slate-400">Chuyển đổi bài viết & Tải Audio</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button 
+            onClick={() => setDarkMode(!darkMode)}
+            className={`p-2 rounded-full transition-colors ${darkMode ? 'bg-slate-800 text-yellow-400 hover:bg-slate-700' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
+            title="Đổi giao diện"
+          >
+            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+          
+          <button 
+            onClick={() => setShowSettings(!showSettings)}
+            className={`p-2 rounded-full transition-colors ${showSettings ? 'bg-indigo-600 text-white' : (darkMode ? 'bg-slate-800 text-slate-300' : 'bg-slate-100 text-slate-600')}`}
+            title="Cài đặt API"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* GIAO DIỆN CHÍNH CHIA LÀM HAI BÊN TRÊN MÀN HÌNH LỚN */}
+      <main className="max-w-7xl mx-auto p-4 lg:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+        
+        {/* PANEL TRÁI: ĐIỀU KHIỂN & CẤU HÌNH PHÍA ĐỐI TÁC (Chỉ hiển thị hoặc thu gọn) */}
+        <div className="lg:col-span-4 space-y-4">
+          
+          {/* Hộp cấu hình API (Dành cho việc nâng cấp hoặc đổi khóa cá nhân) */}
+          {showSettings && (
+            <div className={`p-4 rounded-2xl border transition-all duration-300 ${
+              darkMode ? 'bg-slate-800/50 border-slate-700' : 'bg-white border-slate-200 shadow-sm'
+            }`}>
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <Settings className="w-4 h-4 text-indigo-500" />
+                  Cấu Hình API Key Cá Nhân
+                </h3>
+                <span className="text-[10px] bg-green-100 dark:bg-green-950 text-green-700 dark:text-green-300 px-2 py-0.5 rounded-full font-semibold">Tự động</span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
+                Mặc định ứng dụng sử dụng cổng chung của hệ thống. Bạn có thể dán API Key Gemini của bạn để không bị gián đoạn hay giới hạn lượt đọc.
+              </p>
+              <div className="space-y-2">
+                <input 
+                  type="password"
+                  placeholder="Nhập Gemini API Key của bạn tại đây..."
+                  value={customApiKey}
+                  onChange={(e) => setCustomApiKey(e.target.value)}
+                  className={`w-full text-xs p-2.5 rounded-xl border focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
+                    darkMode ? 'bg-slate-900 border-slate-700 text-slate-200' : 'bg-slate-50 border-slate-300 text-slate-800'
+                  }`}
+                />
+                {customApiKey && (
+                  <button 
+                    onClick={() => { setCustomApiKey(''); showToast("Đã quay lại cấu hình hệ thống mặc định", "info"); }}
+                    className="text-[10px] text-red-500 font-semibold hover:underline block"
+                  >
+                    Xóa khóa cá nhân
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Chọn giọng đọc thông minh */}
+          <div className={`p-4 rounded-2xl border ${
+            darkMode ? 'bg-slate-800/50 border-slate-700' : 'bg-white border-slate-200 shadow-sm'
+          }`}>
+            <h3 className="text-sm font-bold mb-3 flex items-center gap-2 text-indigo-500">
+              <Volume2 className="w-4 h-4" />
+              Chọn Giọng Đọc Chất Lượng
+            </h3>
+            
+            <div className="grid grid-cols-1 gap-2 max-h-[220px] overflow-y-auto pr-1">
+              {VOICES.map((voice) => (
+                <button
+                  key={voice.id}
+                  onClick={() => {
+                    setSelectedVoice(voice.id);
+                    showToast(`Đã chuyển sang giọng ${voice.name}`, "info");
+                  }}
+                  className={`p-2.5 rounded-xl border text-left transition-all ${
+                    selectedVoice === voice.id 
+                      ? 'border-indigo-500 bg-indigo-500/10 dark:bg-indigo-500/20' 
+                      : (darkMode ? 'border-slate-700 hover:bg-slate-800' : 'border-slate-200 hover:bg-slate-50')
+                  }`}
+                >
+                  <div className="flex justify-between items-center">
+                    <span className="font-semibold text-xs">{voice.name}</span>
+                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${
+                      voice.gender === 'Nữ' ? 'bg-pink-100 text-pink-700 dark:bg-pink-950 dark:text-pink-300' : 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                    }`}>
+                      {voice.gender} - {voice.accent}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                    Đặc trưng: {voice.style}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Điều chỉnh ngữ điệu, tốc độ đọc */}
+          <div className={`p-4 rounded-2xl border ${
+            darkMode ? 'bg-slate-800/50 border-slate-700' : 'bg-white border-slate-200 shadow-sm'
+          }`}>
+            <h3 className="text-sm font-bold mb-3 flex items-center gap-2 text-indigo-500">
+              <Sparkles className="w-4 h-4" />
+              Điều Chỉnh Ngữ Điệu & Tốc Độ
+            </h3>
+
+            {/* Trạng thái cảm xúc / Tông giọng */}
+            <div className="mb-4">
+              <label className="text-xs font-semibold block mb-2">Tông giọng & Cảm xúc</label>
+              <div className="grid grid-cols-2 gap-2">
+                {[
+                  { id: 'normal', label: 'Mặc định (Tin tức)' },
+                  { id: 'serious', label: 'Trang trọng (Anchor)' },
+                  { id: 'excited', label: 'Vui vẻ (Năng động)' },
+                  { id: 'whisper', label: 'Thầm thì (Kể truyện)' }
+                ].map((emo) => (
+                  <button
+                    key={emo.id}
+                    onClick={() => setEmotion(emo.id)}
+                    className={`p-2 text-xs rounded-lg border text-center transition-all ${
+                      emotion === emo.id 
+                        ? 'bg-indigo-600 text-white border-transparent' 
+                        : (darkMode ? 'bg-slate-800 border-slate-700 hover:bg-slate-700' : 'bg-slate-50 border-slate-200 hover:bg-slate-100')
+                    }`}
+                  >
+                    {emo.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Điều khiển tốc độ */}
+            <div>
+              <div className="flex justify-between text-xs font-semibold mb-2">
+                <span>Tốc độ đọc</span>
+                <span className="text-indigo-500 font-bold">{speed}x</span>
+              </div>
+              <input 
+                type="range" 
+                min="0.8" 
+                max="1.5" 
+                step="0.1"
+                value={speed}
+                onChange={(e) => setSpeed(parseFloat(e.target.value))}
+                className="w-full h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+              />
+              <div className="flex justify-between text-[9px] text-slate-400 mt-1">
+                <span>Chậm rãi</span>
+                <span>Bình thường</span>
+                <span>Nói nhanh</span>
+              </div>
+            </div>
+          </div>
+
+          {/* Tin mẫu để thử nghiệm nhanh */}
+          <div className={`p-4 rounded-2xl border ${
+            darkMode ? 'bg-slate-800/50 border-slate-700' : 'bg-white border-slate-200 shadow-sm'
+          }`}>
+            <h3 className="text-sm font-bold mb-3 flex items-center gap-2 text-slate-500">
+              <FileText className="w-4 h-4" />
+              Văn bản mẫu thử nhanh
+            </h3>
+            <div className="space-y-2">
+              {SAMPLE_TEXTS.map((sample, index) => (
+                <button
+                  key={index}
+                  onClick={() => applySample(sample.content)}
+                  className={`w-full p-2 rounded-xl text-left border transition-all hover:-translate-y-0.5 ${
+                    darkMode ? 'bg-slate-800/40 border-slate-700 hover:bg-slate-800' : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <div className="text-xs font-bold flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 bg-red-500 rounded-full"></span>
+                    {sample.title}
+                  </div>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-1">
+                    {sample.content}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </div>
+
+        </div>
+
+        {/* PANEL PHẢI: GIAO DIỆN GIẢ LẬP ĐIỆN THOẠI CHUẨN ĐẸP */}
+        <div className="lg:col-span-8 flex flex-col items-center">
+          
+          {/* Trình giả lập điện thoại di động */}
+          <div className={`w-full max-w-[430px] rounded-[40px] border-[12px] overflow-hidden shadow-2xl relative aspect-[9/19] flex flex-col ${
+            darkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-100 border-slate-800'
+          }`}>
+            
+            {/* Tai thỏ (Dynamic Island) giả lập */}
+            <div className="absolute top-2 left-1/2 transform -translate-x-1/2 w-28 h-5 bg-black rounded-full z-40 flex items-center justify-center">
+              <span className="w-2 h-2 bg-slate-900 rounded-full absolute left-4"></span>
+              <span className="w-2 h-2 bg-blue-900/50 rounded-full absolute right-4"></span>
+            </div>
+
+            {/* Thanh trạng thái đỉnh điện thoại */}
+            <div className="pt-8 px-5 pb-2 flex justify-between items-center text-[10px] font-bold text-slate-500 z-30">
+              <span>2:11 PM</span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[9px]">5G</span>
+                <span className="w-4 h-2 bg-slate-400 rounded-sm"></span>
+              </div>
+            </div>
+
+            {/* Màn hình nội dung di động bên trong */}
+            <div className={`flex-1 overflow-y-auto px-4 pb-16 pt-2 flex flex-col ${
+              darkMode ? 'bg-slate-950' : 'bg-white'
+            }`}>
+              
+              {/* Tabs điều hướng trong app */}
+              <div className="flex border-b border-slate-100 dark:border-slate-850 mb-4 text-xs font-semibold sticky top-0 bg-inherit pt-2 z-10">
+                <button 
+                  onClick={() => setActiveTab('generator')}
+                  className={`flex-1 pb-2 text-center border-b-2 transition-all ${
+                    activeTab === 'generator' ? 'border-red-600 text-red-600' : 'border-transparent text-slate-400'
+                  }`}
+                >
+                  Tạo Giọng Đọc
+                </button>
+                <button 
+                  onClick={() => setActiveTab('history')}
+                  className={`flex-1 pb-2 text-center border-b-2 transition-all ${
+                    activeTab === 'history' ? 'border-red-600 text-red-600' : 'border-transparent text-slate-400'
+                  }`}
+                >
+                  Lịch Sử ({history.length})
+                </button>
+                <button 
+                  onClick={() => setActiveTab('instruction')}
+                  className={`flex-1 pb-2 text-center border-b-2 transition-all ${
+                    activeTab === 'instruction' ? 'border-red-600 text-red-600' : 'border-transparent text-slate-400'
+                  }`}
+                >
+                  Hướng dẫn
+                </button>
+              </div>
+
+              {/* NỘI DUNG TAB 1: TẠO GIỌNG ĐỌC */}
+              {activeTab === 'generator' && (
+                <div className="space-y-4 flex-1 flex flex-col">
+                  
+                  {/* Tiêu đề bài báo giả lập */}
+                  <div className="border-l-4 border-red-600 pl-3 py-1">
+                    <span className="text-[9px] text-red-600 font-bold uppercase tracking-wider">XÃ HỘI</span>
+                    <h2 className="text-sm font-black leading-snug mt-0.5">
+                      CÔNG CỤ PHÁT SOUNDTRACK / GIỌNG ĐỌC BÁO CHUYÊN NGHIỆP DÀNH CHO DI ĐỘNG
+                    </h2>
+                  </div>
+
+                  {/* Vùng nhập văn bản thông minh */}
+                  <div className="relative flex-1 min-h-[140px] flex flex-col">
+                    <textarea
+                      value={text}
+                      onChange={(e) => setText(e.target.value)}
+                      placeholder="Dán văn bản hoặc nội dung bài viết cần chuyển sang giọng nói vào đây..."
+                      className={`w-full flex-1 p-3.5 rounded-2xl text-xs border focus:outline-none focus:ring-2 focus:ring-red-500 resize-none leading-relaxed ${
+                        darkMode ? 'bg-slate-900 border-slate-800 text-slate-200' : 'bg-slate-50 border-slate-200 text-slate-800'
+                      }`}
+                    />
+                    <div className="absolute bottom-2.5 right-2.5 flex items-center gap-2">
+                      <span className="text-[9px] text-slate-400 bg-slate-200/50 dark:bg-slate-800/80 px-1.5 py-0.5 rounded">
+                        {text.length} ký tự
+                      </span>
+                      {text && (
+                        <button 
+                          onClick={() => { setText(''); showToast("Đã xóa văn bản", "info"); }}
+                          className="p-1 rounded bg-red-100 hover:bg-red-200 text-red-600"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Trình phát âm thanh di động cao cấp */}
+                  {audioUrl && (
+                    <div className={`p-3.5 rounded-2xl border ${
+                      darkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-50 border-slate-200 shadow-sm'
+                    }`}>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] text-red-600 font-bold flex items-center gap-1">
+                          <span className="w-1.5 h-1.5 bg-red-600 rounded-full animate-ping"></span>
+                          AUDIO SẴN SÀNG
+                        </span>
+                        <span className="text-[9px] text-slate-400">Giọng đọc: {selectedVoice}</span>
+                      </div>
+
+                      {/* Trình phát thanh điều khiển / Waveform giả lập */}
+                      <div className="flex items-center gap-3">
+                        <button
+                          onClick={togglePlay}
+                          className="w-10 h-10 rounded-full bg-red-600 text-white flex items-center justify-center hover:bg-red-700 transition-colors shadow-md shrink-0"
+                        >
+                          {isPlaying ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current ml-0.5" />}
+                        </button>
+
+                        <div className="flex-1 space-y-1">
+                          {/* Thanh trượt phát */}
+                          <input
+                            type="range"
+                            min="0"
+                            max={duration || 100}
+                            value={currentTime}
+                            onChange={handleSeek}
+                            className="w-full h-1 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-red-600"
+                          />
+                          <div className="flex justify-between text-[8px] text-slate-400">
+                            <span>{formatTime(currentTime)}</span>
+                            <span>{formatTime(duration)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Nút bấm tác vụ nhanh trên mobile */}
+                      <div className="grid grid-cols-2 gap-2 mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800/60">
+                        <button
+                          onClick={handleDownload}
+                          className="py-2 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition-all"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Tải Audio
+                        </button>
+                        <button
+                          onClick={handleShare}
+                          className="py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/40 dark:hover:bg-slate-700/60 text-slate-700 dark:text-slate-200 font-semibold text-xs flex items-center justify-center gap-1.5 transition-all"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                          Copy Link
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Nút Convert Lớn */}
+                  <button
+                    onClick={handleGenerateTTS}
+                    disabled={loading}
+                    className="w-full py-3 px-4 rounded-2xl bg-gradient-to-r from-red-600 to-rose-600 text-white font-bold text-xs flex items-center justify-center gap-2 hover:opacity-95 active:scale-[0.98] transition-all disabled:opacity-50 disabled:scale-100 shadow-md shadow-red-500/10"
+                  >
+                    {loading ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Đang tạo giọng đọc AI...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-4 h-4" />
+                        BẮT ĐẦU CHUYỂN ĐỔI (PHÁT / TẢI VỀ)
+                      </>
+                    )}
+                  </button>
+
+                  {/* Gợi ý nhỏ */}
+                  <p className="text-[10px] text-slate-400 text-center italic mt-auto">
+                    Mẹo: Tải file định dạng .wav chất lượng phòng thu, phát cực mượt trên điện thoại.
+                  </p>
+
+                </div>
+              )}
+
+              {/* NỘI DUNG TAB 2: LỊCH SỬ CHUYỂN ĐỔI */}
+              {activeTab === 'history' && (
+                <div className="space-y-3 flex-1 overflow-y-auto">
+                  <div className="flex justify-between items-center mb-1">
+                    <span className="text-[10px] text-slate-400">Các âm thanh đã tạo</span>
+                    {history.length > 0 && (
+                      <button 
+                        onClick={() => { setHistory([]); showToast("Đã xóa toàn bộ lịch sử", "info"); }}
+                        className="text-[10px] text-red-500 hover:underline flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3 h-3" /> Xóa tất cả
+                      </button>
+                    )}
+                  </div>
+
+                  {history.length === 0 ? (
+                    <div className="text-center py-12 text-slate-400">
+                      <History className="w-8 h-8 mx-auto mb-2 stroke-[1.5]" />
+                      <p className="text-xs font-semibold">Chưa có bản ghi nào</p>
+                      <p className="text-[10px] mt-1">Các đoạn audio bạn tạo sẽ được lưu tạm tại đây.</p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {history.map((item) => (
+                        <div 
+                          key={item.id} 
+                          className={`p-3 rounded-xl border text-left flex flex-col gap-2 ${
+                            darkMode ? 'bg-slate-900 border-slate-800' : 'bg-slate-50 border-slate-100'
+                          }`}
+                        >
+                          <div className="flex justify-between items-start">
+                            <span className="text-[9px] text-slate-400">{item.date}</span>
+                            <span className="text-[9px] bg-red-100 dark:bg-red-950 text-red-600 dark:text-red-300 px-1 rounded font-bold">{item.voice}</span>
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-300 font-medium line-clamp-2">
+                            {item.fullText}
+                          </p>
+                          <div className="flex items-center gap-2 mt-1">
+                            <button
+                              onClick={() => {
+                                setAudioUrl(item.url);
+                                setActiveTab('generator');
+                                setTimeout(() => togglePlay(), 150);
+                              }}
+                              className="py-1 px-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[10px] font-bold flex items-center gap-1"
+                            >
+                              <Play className="w-2.5 h-2.5 fill-current" /> Phát lại
+                            </button>
+                            <button
+                              onClick={() => {
+                                const link = document.createElement('a');
+                                link.href = item.url;
+                                link.download = `Giọng-đọc-Lưu-trữ_${Date.now()}.wav`;
+                                document.body.appendChild(link);
+                                link.click();
+                                document.body.removeChild(link);
+                                showToast("Bắt đầu tải file lưu trữ!", "success");
+                              }}
+                              className="py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-[10px] font-bold flex items-center gap-1"
+                            >
+                              <Download className="w-2.5 h-2.5" /> Tải về
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* NỘI DUNG TAB 3: HƯỚNG DẪN CHI TIẾT */}
+              {activeTab === 'instruction' && (
+                <div className="space-y-4 text-xs leading-relaxed flex-1">
+                  <div className="p-3 bg-red-50 dark:bg-red-950/30 rounded-2xl border border-red-100 dark:border-red-900/40 text-red-800 dark:text-red-300">
+                    <h4 className="font-bold flex items-center gap-1.5 mb-1 text-xs">
+                      <HelpCircle className="w-4 h-4" /> Nguyên lý hoạt động?
+                    </h4>
+                    Ứng dụng chuyển đổi bất kỳ văn bản tiếng Việt nào sang file định dạng âm thanh WAV (chất lượng âm thanh trung thực tốt nhất) qua mô hình Gemini mới nhất, mang tới giọng đọc mượt mà không lỗi ngữ pháp.
+                  </div>
+
+                  <div className="space-y-3">
+                    <h4 className="font-bold border-b pb-1 dark:border-slate-800">Các bước làm ra app này trên máy của bạn:</h4>
+                    <ol className="list-decimal pl-4 space-y-2 text-[11px]">
+                      <li>
+                        <strong>Xây dựng giao diện:</strong> Sử dụng React Native (với Expo) để tối ưu hóa thiết kế chạy đa nền tảng.
+                      </li>
+                      <li>
+                        <strong>Thiết lập Kết nối API:</strong> Đăng ký một API TTS như FPT AI, Viettel AI hoặc dùng Gemini.
+                      </li>
+                      <li>
+                        <strong>Tải và Lưu file:</strong> Sử dụng thư viện <code className="bg-slate-100 dark:bg-slate-800 px-1 py-0.5 rounded">expo-file-system</code> để lưu file xuống bộ nhớ máy qua lệnh ghi luồng âm thanh.
+                      </li>
+                    </ol>
+                  </div>
+
+                  <div className="p-3 bg-slate-50 dark:bg-slate-900 rounded-2xl border text-[11px] text-slate-500">
+                    <p className="font-semibold text-slate-700 dark:text-slate-300 mb-1">Bạn muốn lập trình hoàn thiện?</p>
+                    Hãy làm việc trực tiếp với mình qua chat để mình hỗ trợ xuất mã nguồn của dự án sang Flutter hoặc React Native chạy thật để bạn phát hành lên Google Play và App Store nhé!
+                  </div>
+                </div>
+              )}
+
+            </div>
+
+            {/* Nút bấm Home ảo của điện thoại */}
+            <div className="absolute bottom-1.5 left-1/2 transform -translate-x-1/2 w-32 h-1 bg-slate-400 rounded-full z-30"></div>
+          </div>
+
+          <span className="text-xs text-slate-400 mt-3 font-semibold">Màn hình giả lập ứng dụng di động thực tế</span>
+        </div>
+
+      </main>
+
+{/* FOOTER */}
+      <footer className={`border-t py-6 mt-12 text-center text-xs ${
+        darkMode ? 'bg-slate-950 border-slate-800 text-slate-500' : 'bg-slate-100 border-slate-200 text-slate-600'
+      }`}>
+        <p>© 2026 AI Voice Reader. Phát triển trên nền tảng React Native & Gemini AI.</p>
+        <p className="mt-1">Giọng đọc mượt mà chuẩn Tiếng Việt không sợ lỗi ngắt từ.</p>
+      </footer>
+    </div>
+  );
+}
